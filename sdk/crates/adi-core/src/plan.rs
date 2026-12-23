@@ -218,6 +218,40 @@ impl<'a> Planner<'a> {
         });
         out
     }
+    /// Whether a cycle on this machine will reveal `variable`.
+    ///
+    /// Two ways it can: a signal reports it directly (`measures`), or the
+    /// profile derives it from a signal's trace - in espresso four variables
+    /// come from one mass curve. `Domain::signal_for` is where the profile says
+    /// which signal a variable is derived from, and the variable is observed
+    /// only if THIS machine declares that signal.
+    ///
+    /// Where the profile does not say, the answer is yes. That keeps the
+    /// cautious behaviour for any profile that has not been asked, rather than
+    /// guessing it open-loop.
+    ///
+    /// Asked of the declaration rather than of readings that have arrived,
+    /// because what matters is whether a reading WILL follow this step: a
+    /// sensor that has not reported yet still closes the loop. And not of the
+    /// session's memory, which records a recipe's target as the setting of the
+    /// cycle that aimed at it - after one drink that would look like an
+    /// observation when nothing observed anything.
+    fn is_observed(&self, variable: &VariableId) -> bool {
+        let measured_directly = |id: &str| {
+            self.declaration
+                .signals
+                .iter()
+                .any(|s| s.measures.as_ref().is_some_and(|m| m.0 == id))
+        };
+        if measured_directly(&variable.0) {
+            return true;
+        }
+        match self.domain.signal_for(variable) {
+            Some(signal) => self.declaration.signals.iter().any(|s| s.id.0 == signal.0),
+            None => true,
+        }
+    }
+
 
     /// Compute the correction for a chosen candidate.
     ///
@@ -291,7 +325,25 @@ impl<'a> Planner<'a> {
 
         // Low confidence means smaller steps. Overshooting costs a whole cycle
         // and, in a slow domain, possibly a whole week.
-        let scaled = raw_delta * candidate.confidence.clamp(0.1, 1.0) * diagnosis.confidence;
+        //
+        // BUT ONLY WHERE THERE IS A NEXT CYCLE TO CORRECT IT, which means only
+        // where something will observe the outcome. A short step is cautious when a
+        // reading will follow and the loop closes from the other side. With
+        // nothing measuring, there is no other side: the step taken is the
+        // result, every time. A machine with no scale, told its brew response is
+        // 0.8 certain, made every drink a fifth short - 30 ml for a 36 g
+        // espresso, 100 for a 120 g lungo - and nothing could ever notice,
+        // because nothing was looking. Uncertainty about a slope is not a reason
+        // to aim short of the target when aiming short is all there will be.
+        //
+        // The diagnosis's own confidence still applies either way: that is about
+        // whether this is the right thing to change, not how far it will move.
+        let response_confidence = if self.is_observed(&variable) {
+            candidate.confidence.clamp(0.1, 1.0)
+        } else {
+            1.0
+        };
+        let scaled = raw_delta * response_confidence * diagnosis.confidence;
 
         let wanted = current.value + scaled;
         let absolute_value = range.clamp(wanted);

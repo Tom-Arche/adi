@@ -38,6 +38,9 @@ fn skill() -> Skill {
 struct TestDomain {
     variables: Vec<VariableId>,
     knowledge: Knowledge,
+    /// The signal `output_ratio` is derived from, where a test wants the
+    /// profile to say. `None` is a profile that does not say, as most do.
+    ratio_from: Option<&'static str>,
 }
 
 impl TestDomain {
@@ -49,6 +52,14 @@ impl TestDomain {
                 .map(|v| VariableId::from(*v))
                 .collect(),
             knowledge: Knowledge::new(base.into_layer()).unwrap(),
+            ratio_from: None,
+        }
+    }
+
+    fn deriving_ratio_from(signal: &'static str) -> Self {
+        Self {
+            ratio_from: Some(signal),
+            ..Self::new()
         }
     }
 }
@@ -69,6 +80,12 @@ impl Domain for TestDomain {
     }
     fn feedback_vocabulary(&self) -> &[&str] {
         &["good", "bad"]
+    }
+    fn signal_for(&self, variable: &VariableId) -> Option<adi_protocol::ids::SemanticId> {
+        match (variable.0.as_str(), self.ratio_from) {
+            ("output_ratio", Some(signal)) => Some(adi_protocol::ids::SemanticId::from(signal)),
+            _ => None,
+        }
     }
 }
 
@@ -741,4 +758,49 @@ fn describing_an_action_does_not_renumber_it() {
         assert_eq!(a.index, b.index);
         assert_eq!(a.tool, b.tool);
     }
+}
+
+
+/// A cautious step is only cautious if something will see where it landed.
+///
+/// The planner shortens a step by the response's confidence, so that an
+/// uncertain slope approaches its target over cycles instead of overshooting.
+/// That only works where the next cycle observes the outcome. Bob, once his
+/// scale was removed, had nothing observing the drink, and every recipe came
+/// out a fifth short - 30 ml for a 36 g espresso - for ever, because there was
+/// no next cycle to close the gap.
+///
+/// These pin both sides: derived from a signal the machine declares, the step
+/// is still shortened; derived from one it lacks, the full step is taken.
+#[test]
+fn a_step_is_shortened_only_where_the_outcome_will_be_observed() {
+    let d = declaration();
+    let s = skill();
+
+    // Derived from the mass signal, which neutral-machine.yaml declares.
+    let observed = TestDomain::deriving_ratio_from("adi.example.signal.mass");
+    let p = Planner::new(&d, Some(&s), &observed);
+    let c = &p.candidates(&VariableId::from("output_ratio"))[0];
+    let plan = p
+        .plan(&wants("output_ratio", 0.4, 1.0), c, Quantity::new(40.0, Unit::Ml))
+        .unwrap();
+    assert!(
+        (plan.delta.value - 19.0).abs() < 1e-9,
+        "observed: 0.4 / 0.02 = 20, shortened by the 0.95 confidence to 19; got {}",
+        plan.delta.value
+    );
+
+    // Derived from a signal this machine does not have: nothing will observe it.
+    let unobserved = TestDomain::deriving_ratio_from("adi.example.signal.not_fitted");
+    let p = Planner::new(&d, Some(&s), &unobserved);
+    let c = &p.candidates(&VariableId::from("output_ratio"))[0];
+    let plan = p
+        .plan(&wants("output_ratio", 0.4, 1.0), c, Quantity::new(40.0, Unit::Ml))
+        .unwrap();
+    assert!(
+        (plan.delta.value - 20.0).abs() < 1e-9,
+        "unobserved: the full 20, because a shortened step would simply be the result; got {}",
+        plan.delta.value
+    );
+    assert!((plan.absolute.value - 60.0).abs() < 1e-9);
 }
