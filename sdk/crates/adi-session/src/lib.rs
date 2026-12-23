@@ -1267,6 +1267,13 @@ impl<'a> Session<'a> {
     pub fn answered_last_tick(&self) -> bool {
         self.answered_last_tick
     }
+    /// The declaration this session was opened with: what the machine said it
+    /// is, its tools and its checks. Read-only, and the same one the planner
+    /// and the envelope are working from.
+    pub fn declaration(&self) -> &'a Declaration {
+        self.declaration
+    }
+
 
     /// The latest reading of each outcome the appliance measures.
     pub fn measurements(&self) -> &BTreeMap<adi_protocol::ids::VariableId, Quantity> {

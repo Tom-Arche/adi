@@ -438,28 +438,26 @@ pub fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if let Err(error) = outcome {
-            report(error.as_ref());
-
-            // AND WHICH ONE, where the readings can say.
+            // An appliance refusal is said, not only printed. A spoken order for
+            // a recipe used to end here with a console line and nothing aloud -
+            // after Bob had already said "coming right up". Named drinks went
+            // through report_refusal and were spoken; recipes were not. Now both
+            // are. Which tool was refused is not known at this level, so every
+            // check the machine reports as unmet is offered.
             //
-            // The wire carries a reason CATEGORY and never a name: ADI-P 9.2
-            // has the appliance answer `PRECONDITION_FAILED`, not which
-            // precondition. So a refusal arrived as "something that has to be
-            // true before that will run is not", which is accurate and no use
-            // at all to somebody standing there holding a cup.
-            //
-            // The conditions the appliance publishes are the way back. Each
-            // one is a reading the engine already has, so naming the false
-            // ones needs no model and cannot be wrong in the way a guess
-            // would be: it reports what the machine says about itself.
             // Only for a refusal the APPLIANCE made. A model backend that
-            // returned something unparseable has nothing to do with the cup,
-            // and saying "the cup already has something in it" after one made
-            // the machine look broken in a second, unrelated way.
-            if error.to_string().contains("the appliance refused the call")
-                || error.to_string().contains("the appliance stopped the operation")
-            {
-                blocked_by(&session);
+            // returned something unparseable has nothing to do with the machine,
+            // and naming an empty tank after one would make the machine look
+            // broken in a second, unrelated way.
+            if error.to_string().contains("the appliance refused the call") {
+                report_refusal(explainer.as_ref(), line, error.as_ref(), &voice, None, &session);
+            } else {
+                report(error.as_ref());
+                // Stopped part way: printed with what the machine reports, so
+                // the console says which check went false mid-drink.
+                if error.to_string().contains("the appliance stopped the operation") {
+                    print_unmet(&unmet_conditions(&session, None));
+                }
             }
 
             // A session whose link is gone cannot do anything further, so
@@ -911,9 +909,11 @@ fn read_wav(path: &Path) -> Result<adi_language::Audio, Box<dyn std::error::Erro
 /// different thing to do about it, which is the only reason to translate them.
 fn plainly(reason: &str) -> &str {
     match reason {
-        "Interlock" => {
-            "something the machine checks for itself is not right. It enforces this on its own, so nothing the engine sends will get around it"
-        }
+        // Said aloud where there is no model, so no word of the engine's in it.
+        // It also told the person that "nothing the engine sends will get
+        // around it", which is true and is not something a customer needs to
+        // hear about their coffee.
+        "Interlock" => "something the machine checks for itself is not ready",
         "Busy" => "the machine is already doing something. Try again when it has finished",
         "RateLimited" => {
             "too soon after the last call of that tool. The declaration states the interval"
@@ -941,42 +941,72 @@ fn plainly(reason: &str) -> &str {
         _ => "the machine would not do that, and did not say why in words I can pass on",
     }
 }
+/// Which of the machine's own checks are not met, from what it reports.
+///
+/// The wire carries a reason CATEGORY and never a name: ADI-P 9.2 has the
+/// appliance answer INTERLOCK, not which interlock. The checks it publishes are
+/// the way back, and each one is a reading the engine already has, so naming
+/// the unmet ones needs no model and cannot be wrong the way a guess would be.
+///
+/// The checks are the declaration's: its interlocks, and preconditions of the
+/// form `name == true`. With `tool` given, only those that stop that tool; with
+/// none, all of them. A check is matched to the reading of the variable that
+/// shares its name (`water_present` and `x.bob.water_present`), and counts as
+/// unmet when that reads 0.
+///
+/// This replaced a list of Bob's variables and English sentences written into
+/// the engine itself - including two for a cup scale that no longer exists.
+/// The facts go to the explainer and it says them; the engine knows no coffee.
+fn unmet_conditions(
+    session: &Session<'_>,
+    tool: Option<&str>,
+) -> Vec<adi_language::UnmetCondition> {
+    let declaration = session.declaration();
+    let mut checks: Vec<String> = Vec::new();
 
-/// What the machine says is wrong with itself, where a reading says so.
-///
-/// Boolean conditions only - a reading of 0 on a variable the declaration
-/// describes as a yes-or-no condition. A quantity reading low is not a
-/// blocker and saying so would be noise.
-///
-/// Says what to DO about each, because "cup_present is 0" is a sentence for a
-/// log. Somebody at the machine needs "there is no cup on the platform".
-fn blocked_by(session: &Session<'_>) {
-    let mut said = false;
-    for (variable, reading) in session.measurements() {
-        if reading.value != 0.0 {
-            continue;
-        }
-        let advice = match variable.0.as_str() {
-            "x.bob.cup_present" => "there is no cup on the platform. Put one under the spout",
-            "x.bob.cup_empty" => {
-                "the cup already has something in it. Put a fresh one under the spout and say so"
-            }
-            "x.bob.beans_present" => "the bean hopper is empty",
-            "x.bob.water_present" => "the water tank needs filling",
-            "x.bob.milk_present" => "the milk hose is not in any milk",
-            "x.bob.grounds_space" => "the grounds container is full and needs emptying",
-            "x.bob.tray_present" => "the drip tray is not in place",
-            // Deliberately nothing for the rest. A variable this does not
-            // recognise is either not a condition or not one a person can do
-            // anything about, and inventing advice for it would be worse than
-            // the generic sentence above.
-            _ => continue,
+    for interlock in &declaration.envelope.interlocks {
+        let applies = match tool {
+            Some(t) => interlock.blocks.iter().any(|b| b == "*" || b == t),
+            None => true,
         };
-        if !said {
-            println!("  because");
-            said = true;
+        if applies && !checks.contains(&interlock.id) {
+            checks.push(interlock.id.clone());
         }
-        println!("               {advice}");
+    }
+    let preconditions: Vec<&String> = match tool {
+        Some(t) => declaration
+            .tool(&adi_protocol::ids::SemanticId::from(t))
+            .map(|t| t.preconditions.iter().collect())
+            .unwrap_or_default(),
+        None => declaration.tools.iter().flat_map(|t| t.preconditions.iter()).collect(),
+    };
+    for p in preconditions {
+        if let Some(name) = p.strip_suffix("== true").map(str::trim) {
+            if !checks.iter().any(|c| c == name) {
+                checks.push(name.to_string());
+            }
+        }
+    }
+
+    let mut unmet = Vec::new();
+    for check in checks {
+        let suffix = format!(".{check}");
+        let reading = session
+            .measurements()
+            .iter()
+            .find(|(variable, _)| variable.0 == check || variable.0.ends_with(&suffix))
+            .map(|(_, reading)| reading.value);
+        if reading == Some(0.0) {
+            unmet.push(adi_language::UnmetCondition { check, reading: 0.0 });
+        }
+    }
+    unmet
+}
+
+fn print_unmet(unmet: &[adi_language::UnmetCondition]) {
+    for (i, u) in unmet.iter().enumerate() {
+        let label = if i == 0 { "because" } else { "" };
+        println!("  {label:<12} {} reads {}", u.check, u.reading);
     }
 }
 
@@ -2293,17 +2323,38 @@ fn report_refusal(
     asked: &str,
     error: &(dyn std::error::Error + 'static),
     voice: &Voice,
+    // Which tool was refused, where known, so only the checks that stop it
+    // are named - ordering hot water should not mention the beans.
+    tool: Option<&str>,
+    session: &Session<'_>,
 ) {
     let reason = error.to_string();
+
+    // Only a refusal ABOUT a condition has conditions to name. A rate limit or
+    // a fault refused for its own reason, and listing an empty hopper beside
+    // one would give the wrong reason with confidence.
+    let unmet = if reason.contains("Interlock") || reason.contains("PreconditionFailed") {
+        unmet_conditions(session, tool)
+    } else {
+        Vec::new()
+    };
 
     // The fallback used to be `reason` itself, which is how "model returned a
     // malformed selection: the value proposed for 'amount' is 0 Ml" came to be
     // said aloud to somebody holding a cup. When the explainer cannot be
     // reached the words have to come from somewhere that knows English, and
     // `plainly` is that somewhere.
-    let spoken = match explainer.explain_refusal(asked, &reason) {
+    let spoken = match explainer.explain_refusal(asked, &reason, &unmet) {
         Ok(text) => Spoken::from_explainer(text),
-        Err(_) => Spoken::plainly_put(&reason),
+        // The bare reason, which is what `plainly` knows. It was handed the
+        // whole sentence - "the appliance refused the call: Interlock" - matched
+        // none of its reasons, and every refusal fell through to the vaguest
+        // thing it can say.
+        Err(_) => Spoken::plainly_put(
+            reason
+                .strip_prefix("the appliance refused the call: ")
+                .unwrap_or(&reason),
+        ),
     };
 
     // The raw reason stays on the console. Whoever is at the terminal wants the
@@ -2312,6 +2363,7 @@ fn report_refusal(
     if spoken.as_str() != reason {
         println!("  reason       {reason}");
     }
+    print_unmet(&unmet);
     voice.say(&spoken);
 }
 
@@ -2495,7 +2547,7 @@ fn perform_named(
             if is_fatal(&error) {
                 return Err(error.into());
             }
-            report_refusal(explainer, &name, &error, voice);
+            report_refusal(explainer, &name, &error, voice, Some(tool.as_str()), session);
             return Ok(());
         }
     };

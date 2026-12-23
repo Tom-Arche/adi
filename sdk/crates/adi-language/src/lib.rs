@@ -129,13 +129,38 @@ pub trait Explainer {
     /// which is already accurate: this seam only makes it sound like a person
     /// said it.
     ///
-    /// Defaulted to the engine's own words, so an explainer that cannot
-    /// rephrase still says something true. Accuracy is not what is being
-    /// added here; warmth is.
-    fn explain_refusal(&self, asked: &str, reason: &str) -> Result<String, LanguageError> {
-        let _ = asked;
-        Ok(reason.to_string())
+    /// `unmet` is which of the machine's own checks stand in the way, read from
+    /// what it reports about itself - "water_present" reading 0, say. The wire
+    /// carries only a reason CATEGORY (ADI-P 9.2 has the appliance answer
+    /// INTERLOCK, not which one), so without these a model can only say that
+    /// something is not ready. With them it can say the tank is empty. Empty
+    /// where nothing can be named, and then the reason is all there is.
+    ///
+    /// Defaulted to "cannot", NOT to the reason itself. It used to return the
+    /// reason, and the caller then spoke it as though a person had written it:
+    /// "the appliance refused the call: Interlock", aloud, on every build with
+    /// no model. Refusing here hands the caller its own plain-words fallback.
+    fn explain_refusal(
+        &self,
+        asked: &str,
+        reason: &str,
+        unmet: &[UnmetCondition],
+    ) -> Result<String, LanguageError> {
+        let _ = (asked, reason, unmet);
+        Err(LanguageError::NoBackend("explainer"))
     }
+}
+
+/// One of the machine's own checks that is not met, as it reports it.
+///
+/// The check is named as the declaration names it ("water_present"), and the
+/// reading is what the appliance last published for it - 0 for a yes/no that
+/// is no. Facts, not words: the explainer says them to a person, and nothing
+/// here has to know what a water tank is.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct UnmetCondition {
+    pub check: String,
+    pub reading: f64,
 }
 
 /// Explains from the record alone, with no model.
@@ -216,6 +241,17 @@ impl<E: Explainer + ?Sized> Explainer for &E {
     fn explain(&self, record: &DecisionRecord) -> Result<String, LanguageError> {
         (**self).explain(record)
     }
+
+    // Forwarded, which it was not: through this wrapper a refusal fell to the
+    // trait's default and the explainer underneath was never asked.
+    fn explain_refusal(
+        &self,
+        asked: &str,
+        reason: &str,
+        unmet: &[UnmetCondition],
+    ) -> Result<String, LanguageError> {
+        (**self).explain_refusal(asked, reason, unmet)
+    }
 }
 
 impl<T: Transcriber + ?Sized> Transcriber for Box<T> {
@@ -241,6 +277,17 @@ impl<S: Speaker + ?Sized> Speaker for Box<S> {
 impl<E: Explainer + ?Sized> Explainer for Box<E> {
     fn explain(&self, record: &DecisionRecord) -> Result<String, LanguageError> {
         (**self).explain(record)
+    }
+
+    // Forwarded, which it was not: through this wrapper a refusal fell to the
+    // trait's default and the explainer underneath was never asked.
+    fn explain_refusal(
+        &self,
+        asked: &str,
+        reason: &str,
+        unmet: &[UnmetCondition],
+    ) -> Result<String, LanguageError> {
+        (**self).explain_refusal(asked, reason, unmet)
     }
 }
 

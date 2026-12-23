@@ -26,7 +26,7 @@
 use std::sync::Arc;
 
 use adi_core::record::{DecisionRecord, SelectedBy, ValueSource};
-use adi_language::{Explainer, LanguageError};
+use adi_language::{Explainer, LanguageError, UnmetCondition};
 use serde::Serialize;
 
 use crate::backend::ProcessBackend;
@@ -87,6 +87,11 @@ struct Refusal<'a> {
     /// Why it was refused, in the engine's. Already accurate; this seam is
     /// only making it sound like a person said it.
     reason: &'a str,
+    /// Which of the machine's own checks are not met, where they can be named.
+    /// Left out entirely when there are none, so the request is exactly what
+    /// it was before this field existed and no program has to know about it.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    unmet: &'a [UnmetCondition],
 }
 
 #[derive(Debug, Serialize)]
@@ -202,12 +207,52 @@ impl Explainer for ProcessExplainer {
         self.ask(&line)
     }
 
-    fn explain_refusal(&self, asked: &str, reason: &str) -> Result<String, LanguageError> {
+    fn explain_refusal(
+        &self,
+        asked: &str,
+        reason: &str,
+        unmet: &[UnmetCondition],
+    ) -> Result<String, LanguageError> {
         let request = RefusalRequest {
-            refusal: Refusal { asked, reason },
+            refusal: Refusal { asked, reason, unmet },
         };
         let line = serde_json::to_string(&request)
             .map_err(|e| LanguageError::Backend(format!("could not encode the refusal: {e}")))?;
         self.ask(&line)
+    }
+}
+
+
+#[cfg(test)]
+mod refusal_shape {
+    //! What a program is sent when the machine refuses something.
+
+    use super::*;
+
+    fn json(asked: &str, reason: &str, unmet: &[UnmetCondition]) -> String {
+        serde_json::to_string(&RefusalRequest {
+            refusal: Refusal { asked, reason, unmet },
+        })
+        .expect("serialises")
+    }
+
+    /// Unchanged when nothing can be named, so no program has to know the
+    /// field exists.
+    #[test]
+    fn with_nothing_to_name_it_is_what_it_always_was() {
+        assert_eq!(
+            json("cortado", "the appliance refused the call: Interlock", &[]),
+            r#"{"refusal":{"asked":"cortado","reason":"the appliance refused the call: Interlock"}}"#
+        );
+    }
+
+    /// With a check to name, the program is told which one and what it reads.
+    #[test]
+    fn an_unmet_check_is_named_with_its_reading() {
+        let unmet = [UnmetCondition { check: "water_present".into(), reading: 0.0 }];
+        assert_eq!(
+            json("cortado", "the appliance refused the call: Interlock", &unmet),
+            r#"{"refusal":{"asked":"cortado","reason":"the appliance refused the call: Interlock","unmet":[{"check":"water_present","reading":0.0}]}}"#
+        );
     }
 }
