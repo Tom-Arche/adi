@@ -236,7 +236,7 @@ impl ProcessChooser {
                     per_unit: c.per_unit,
                     confidence: c.confidence,
                     unit: c.param_unit.as_str().to_string(),
-                    current: present(context, &c.parameter),
+                    current: present(context, c.tool.as_str(), &c.parameter),
                     description: &c.description,
                     also_affects: c.also_affects.iter().map(|v| v.as_str()).collect(),
                 })
@@ -306,8 +306,24 @@ impl ProcessChooser {
 /// This read the cycle alone, and a request has no cycle, so at D2 a model
 /// was asked for an absolute setting without being told the present one on
 /// every spoken request.
-fn present(context: &SelectionContext<'_>, parameter: &str) -> Option<f64> {
+fn present(context: &SelectionContext<'_>, tool: &str, parameter: &str) -> Option<f64> {
     if let Some(settings) = context.settings {
+        // THE EXACT KEY FIRST: this tool's parameter, not any parameter of that
+        // name. A model choosing at D2 is told each candidate's present setting
+        // and adds the change to it, so a wrong one is sent.
+        //
+        // This matched on the bare name - the first setting whose name ended in
+        // it - and a machine with `level` on both its strength and its
+        // temperature showed the temperature dial at wherever the STRENGTH was.
+        // Asked to make a coffee hotter with strength at 9, the model was told
+        // the temperature was at 9, added one, and proposed 10; the clamp to 3
+        // happened to land right. With strength at 1 it would have lowered the
+        // temperature it was asked to raise. The planner was fixed for exactly
+        // this; the copy shown to the model was not.
+        let exact = format!("{tool}#{parameter}");
+        if let Some(found) = settings.get(&exact) {
+            return Some(found.value);
+        }
         if let Some(found) = settings
             .iter()
             .find(|(name, _)| name.as_str() == parameter || name.ends_with(parameter))
@@ -371,3 +387,43 @@ impl ActionChooser for ProcessChooser {
 
 // The child is reaped by `ProcessBackend`'s own `Drop`, when the last seam
 // holding it releases it.
+
+#[cfg(test)]
+mod present_setting {
+    //! The present setting a model at D2 is shown for each candidate.
+
+    use super::*;
+    use adi_protocol::units::{Quantity, Unit};
+    use std::collections::BTreeMap;
+
+    /// Two dials sharing a parameter name must each show their own position.
+    ///
+    /// Bob's strength and temperature both take `level`. The session keeps
+    /// each under its exact `tool#parameter` key and also under the bare
+    /// name, which is ambiguous by construction. Matched on the bare name, the
+    /// temperature showed the strength's position: a model asked to make a
+    /// coffee hotter with strength at 9 was told the temperature was at 9 and
+    /// proposed 10.
+    #[test]
+    fn a_shared_parameter_name_shows_each_tool_its_own_position() {
+        let mut settings = BTreeMap::new();
+        settings.insert("x.bob.brew.set_strength#level".to_string(), Quantity::new(9.0, Unit::Step));
+        settings.insert("x.bob.brew.set_temperature_level#level".to_string(), Quantity::new(2.0, Unit::Step));
+        // The ambiguous bare name, holding the strength, as the session leaves it.
+        settings.insert("level".to_string(), Quantity::new(9.0, Unit::Step));
+
+        let context = SelectionContext { settings: Some(&settings), ..Default::default() };
+
+        assert_eq!(present(&context, "x.bob.brew.set_temperature_level", "level"), Some(2.0));
+        assert_eq!(present(&context, "x.bob.brew.set_strength", "level"), Some(9.0));
+    }
+
+    /// Where only a loose name is known, the old match still answers.
+    #[test]
+    fn without_an_exact_key_the_bare_name_still_answers() {
+        let mut settings = BTreeMap::new();
+        settings.insert("volume".to_string(), Quantity::new(40.0, Unit::Ml));
+        let context = SelectionContext { settings: Some(&settings), ..Default::default() };
+        assert_eq!(present(&context, "adi.espresso.brew.start", "volume"), Some(40.0));
+    }
+}

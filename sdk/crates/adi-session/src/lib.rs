@@ -1300,15 +1300,28 @@ impl<'a> Session<'a> {
     /// Three sources in order, and the order is the point:
     ///
     ///   1. a reading the appliance has published - fact
-    ///   2. what the last cycle was SET to - what the machine was told
-    ///   3. what the skill says the control's present position means
+    ///   2. what the skill says the control's PRESENT position means
+    ///   3. what the last cycle was set to
     ///
-    /// A reading is fact and a remembered setting is what the machine was
-    /// told, so both outrank an estimate. The estimate exists for the outcome
-    /// no reading will ever cover: a switch moves the dose and nothing weighs
-    /// it, so without it such a control is described in the skill and
+    /// A reading is fact, so it comes first. The estimate exists for the
+    /// outcome no reading will ever cover: a switch moves the dose and nothing
+    /// weighs it, so without it such a control is described in the skill and
     /// unreachable by any request - a correction is sized from where an
     /// outcome is, and nothing knew.
+    ///
+    /// THE ESTIMATE NOW OUTRANKS THE LAST CYCLE, which it did not. Both are
+    /// what the machine was told, but the estimate is worked out from where the
+    /// control stands NOW, and the last cycle says where it stood THEN - and this
+    /// function is asked where an outcome stands now. Where they disagree the
+    /// control has moved since, and the present is the better answer.
+    ///
+    /// It mattered as soon as nothing weighed the cup. A recipe records its
+    /// target as the setting of the cycle that aimed at it, so after one 36 g
+    /// espresso the last cycle said 36 g; the next espresso was sized from
+    /// there, found nothing to add, and sent the machine's minimum. The brew
+    /// control had gone back to rest, and the estimate from it said 0 g -
+    /// exactly what the scale used to read for an empty cup. Every repeat order
+    /// came out at 15 ml.
     ///
     /// HELD IN ONE PLACE because it is needed twice and the two uses had
     /// drifted. Sizing a correction used the whole chain; resolving a target
@@ -1323,8 +1336,8 @@ impl<'a> Session<'a> {
         self.measured
             .get(variable)
             .copied()
-            .or_else(|| self.memory.last().and_then(|r| r.setting(variable)))
             .or_else(|| self.estimated(variable))
+            .or_else(|| self.memory.last().and_then(|r| r.setting(variable)))
     }
 
     fn estimated(&self, variable: &adi_protocol::ids::VariableId) -> Option<Quantity> {
