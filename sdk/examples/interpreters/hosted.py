@@ -339,6 +339,138 @@ def call_model(system, user, schema):
 # ------------------------------------------------------------- interpreting
 
 
+PLAN_ADDENDUM = """
+
+ADDITIONS FROM THIS BACKEND, which are not part of the engine's own contract:
+
+Where the machine has its own product for what was asked - a tool that makes
+that drink whole - use it rather than assembling the drink from parts. Where
+something is asked for that no single tool makes, build it from the tools, in
+order.
+
+Amounts come from the notes, where they say what a drink usually is, and from
+what the person said. A setting shown with `now` is where the machine is set
+at this moment: "a bit stronger" is a step or two above that.
+
+What you remember making is listed with the settings each drink was made with,
+so "the same again" or "like last time, but longer" can be planned from it.
+"""
+
+
+def planning(request):
+    """Whether this request is at D2, where the reply is a plan."""
+    return bool(request.get("tools"))
+
+
+def plan_schema(request):
+    """The D2 contract, flat, for strict structured output.
+
+    The engine sends `oneOf` at the root, which strict structured output does
+    not accept, and plan values keyed by setting name, which a fixed schema
+    cannot list per tool. So: a reply type, and steps whose values are a list
+    of setting-and-number pairs. interpret() converts it back.
+    """
+    tools = request.get("tools", [])
+    indices = [t["index"] for t in tools] or [0]
+    settings = sorted({s["name"] for t in tools for s in t.get("settings", [])}) or ["none"]
+    nullable = {"type": ["string", "null"]}
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["reply_type", "steps", "say", "question", "because",
+                     "answer_text", "drew_on"],
+        "properties": {
+            "reply_type": {"type": "string", "enum": ["plan", "clarify", "answer"]},
+            "steps": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["tool", "values"],
+                    "properties": {
+                        "tool": {"type": "integer", "enum": indices},
+                        "values": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "required": ["setting", "value"],
+                                "properties": {
+                                    "setting": {"type": "string", "enum": settings},
+                                    "value": {"type": "number"},
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+            "say": nullable,
+            "question": nullable,
+            "because": nullable,
+            "answer_text": nullable,
+            "drew_on": {"type": "array", "items": {"type": "string"}},
+        },
+    }
+
+
+def plan_or_other(reply):
+    """The flat D2 reply, back in the engine's shape."""
+    kind = reply.get("reply_type")
+    if kind == "answer":
+        return {
+            "answer": {
+                "text": reply.get("answer_text") or "I do not know.",
+                "drew_on": reply.get("drew_on") or [],
+            }
+        }
+    if kind == "clarify":
+        return clarify(
+            reply.get("question") or "Could you say that again?",
+            reply.get("because") or "the request was not specific enough",
+        )
+    steps = []
+    for step in reply.get("steps") or []:
+        values = {}
+        for pair in step.get("values") or []:
+            if pair.get("setting") and pair.get("setting") != "none":
+                values[pair["setting"]] = pair.get("value")
+        steps.append({"tool": step.get("tool"), "values": values})
+    if not steps:
+        return clarify(
+            "What would you like me to make?",
+            "the reply was a plan with no steps in it",
+        )
+    out = {"plan": {"steps": steps}}
+    text = (reply.get("say") or "").strip()
+    if text:
+        out["say"] = text
+    return out
+
+
+def tools_section(request):
+    """The tools, each setting with its unit, range, step, default and now."""
+    lines = ["\nTools you can use, by number. Each step of a plan names one:"]
+    for tool in request.get("tools", []):
+        head = "  {}: {}".format(tool["index"], tool["name"])
+        if tool.get("hazard"):
+            head += "  (hazard: {})".format(", ".join(tool["hazard"]))
+        lines.append(head)
+        if tool.get("description"):
+            lines.append("      " + " ".join(tool["description"].split()))
+        for s in tool.get("settings", []):
+            parts = ["{} to {} {}".format(s["min"], s["max"], s["unit"])]
+            if s.get("step"):
+                parts.append("in steps of {}".format(s["step"]))
+            if s.get("default") is not None:
+                parts.append("default {}".format(s["default"]))
+            if s.get("now") is not None:
+                parts.append("now {}".format(s["now"]))
+            if s.get("optional"):
+                parts.append("may be left out")
+            lines.append("      setting {}: {}".format(s["name"], ", ".join(parts)))
+    return lines
+
+
 def interpreter_schema(request):
     """The schema for one utterance, narrowed to this machine.
 
@@ -527,6 +659,13 @@ def interpreter_prompt(request):
     movable = [v for v in variables if v.get("reach")]
     readings = [v for v in variables if not v.get("reach")]
 
+    # At D2 the model plans with tools and settings, so the outcomes the engine
+    # would otherwise plan towards are not shown as things to change: the tool
+    # list is what it can change, in the machine's own units.
+    if planning(request):
+        lines.extend(tools_section(request))
+        movable = []
+
     if movable:
         lines.append("\nWhat this machine can change:")
         for v in movable:
@@ -582,8 +721,9 @@ def interpreter_prompt(request):
             # It also shows what a drink does NOT specify, which is the other
             # half of the same mistake: "more water through the coffee" had a
             # model reach for a hot water step belonging to another drink.
-            for variable, band in style.get("targets") or []:
-                lines.append("      {} = {}".format(variable, band))
+            if not planning(request):
+                for variable, band in style.get("targets") or []:
+                    lines.append("      {} = {}".format(variable, band))
 
     actions = request.get("actions", [])
     if actions:
@@ -623,12 +763,18 @@ def interpreter_prompt(request):
             "says what they have already told you and what you have already "
             "told them."
         )
-        lines.append(
-            "  One thing it is NOT: a source of numbers. Every quantity comes "
-            "from a style, a skill response or the declared envelope. Where "
-            "something said here and a decision below disagree, the decision "
-            "is what actually happened."
-        )
+        if not planning(request):
+            lines.append(
+                "  One thing it is NOT: a source of numbers. Every quantity comes "
+                "from a style, a skill response or the declared envelope. Where "
+                "something said here and a decision below disagree, the decision "
+                "is what actually happened."
+            )
+        else:
+            lines.append(
+                "  Where something said here and a decision below disagree, the "
+                "decision is what actually happened."
+            )
         for turn in conversation:
             lines.append("  they said: " + turn.get("said", ""))
             for reply in turn.get("replies", []) or []:
@@ -680,6 +826,16 @@ def interpreter_prompt(request):
 
 
 def interpret(request):
+    if planning(request):
+        system = (request.get("instruction") or "") + PLAN_ADDENDUM
+        reply = call_model(system, interpreter_prompt(request), plan_schema(request))
+        if reply is None:
+            return clarify(
+                "Sorry, could you say that again?",
+                "the language service did not answer in time",
+            )
+        return plan_or_other(reply)
+
     system = (request.get("instruction") or "") + ADDENDUM
     reply = call_model(system, interpreter_prompt(request), interpreter_schema(request))
 

@@ -68,6 +68,10 @@ pub struct Surroundings {
     /// than from knowledge, and because the engine and the model must number
     /// them identically: the reply is a position in this list.
     pub actions: Vec<adi_language::context::ActionLine>,
+    /// At D2, the tools the model plans with, numbered. ADI-P 9.3. Empty below
+    /// D2, where the model does not choose values and the contract is the
+    /// intent one. When present, the reply contract is a plan.
+    pub tools: Vec<crate::ToolLine>,
 }
 
 
@@ -120,6 +124,11 @@ struct Request<'a> {
     /// in which case the schema offers no arm for one either.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     actions: &'a [ActionLineOut<'a>],
+    /// At D2, the tools to plan with, each setting with where it is now. When
+    /// present the reply is a plan, an answer or a question back, and
+    /// `actions` is not sent: every action is one of these tools.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<crate::ToolLine>,
     /// What the appliance is reading now. A request may be stated entirely
     /// against it, and "a bit warmer" has nothing to be warmer than without
     /// it.
@@ -219,6 +228,7 @@ pub struct ProcessInterpreter {
     /// What this machine is, where the caller supplied it.
     device: Option<String>,
     actions: Vec<adi_language::context::ActionLine>,
+    tools: Vec<crate::ToolLine>,
 }
 
 impl ProcessInterpreter {
@@ -255,6 +265,7 @@ impl ProcessInterpreter {
             notes: surroundings.notes,
             device: surroundings.device,
             actions: surroundings.actions,
+            tools: surroundings.tools,
         }
     }
 
@@ -428,18 +439,46 @@ impl Interpreter for ProcessInterpreter {
         // The schema is narrowed from the identifiers. A description is for the
         // prompt and is not something a model may emit.
         let style_names: Vec<String> = assembled.styles.iter().map(|s| s.name.clone()).collect();
-        let schema =
+        // At D2 the model plans: the tool list, each setting with where the
+        // machine says it is now, and the plan contract. Below D2, the intent
+        // contract.
+        let planning = !self.tools.is_empty();
+        let tools: Vec<crate::ToolLine> = if planning {
+            let mut tools = self.tools.clone();
+            if let Some(now) = context.settings {
+                for tool in &mut tools {
+                    for setting in &mut tool.settings {
+                        setting.now = now
+                            .get(&format!("{}#{}", tool.id, setting.name))
+                            .map(|q| q.value);
+                    }
+                }
+            }
+            tools
+        } else {
+            Vec::new()
+        };
+        let schema = if planning {
+            crate::plan_schema(&tools)
+        } else {
             crate::narrowed_schema(
-            &style_names,
-            &assembled.materials,
-            &schema_variables,
-            assembled.actions.len(),
-        );
+                &style_names,
+                &assembled.materials,
+                &schema_variables,
+                assembled.actions.len(),
+            )
+        };
+        let no_actions: Vec<ActionLineOut<'_>> = Vec::new();
 
         let request = Request {
             utterance: &assembled.utterance,
-            instruction: crate::OUTPUT_INSTRUCTION,
-            actions: &action_lines,
+            instruction: if planning {
+                crate::PLAN_INSTRUCTION
+            } else {
+                crate::OUTPUT_INSTRUCTION
+            },
+            actions: if planning { &no_actions } else { &action_lines },
+            tools,
             schema: &schema,
             styles: &assembled.styles,
             materials: &assembled.materials,

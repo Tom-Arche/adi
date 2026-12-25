@@ -662,6 +662,46 @@ Normative requirements:
    within `max_time_to_safe_ms`.
 5. Nothing in a skill or knowledge extension may relax the envelope. See 6.4.
 
+#### Limits on what actions add up to
+
+An invariant bounds a total that several invocations contribute to, which no
+per-call range can express: three dispenses of 150 ml are each in range and
+together overflow a 320 ml cup.
+
+```yaml
+  invariants:
+    - id: "cup_capacity"
+      quantity: "cup_contents"
+      max: 400.0
+      unit: ml
+      accumulates:                     # tool -> the parameter it adds
+        "adi.espresso.brew.start": "volume"
+        "x.example.water.dispense": "amount"
+      reset_on: ["x.example.cup.fresh"]
+      per_order: true
+```
+
+`reset_on` names the tools that set the total back to zero, typically the act of
+replacing the container.
+
+`per_order` is for an appliance that cannot sense the container being replaced.
+The total then covers one order rather than the whole session: at the start of
+each order that would add to it, the engine invokes the first `reset_on` tool
+itself. That one invocation resets the appliance's accumulator and the engine's
+together, so the two never disagree, and within an order the total still
+accumulates, so two steps of one request still cannot overfill the container.
+Without it, such an appliance can only reset when somebody remembers to say so,
+and a session that forgets refuses every action once the total is reached.
+
+Requirements on a `per_order` invariant:
+
+1. Its first `reset_on` tool MUST have `engine` in its `authority` and MUST be
+   invocable with no arguments. Declaring it `engine` only keeps it out of the
+   actions offered to an operator or a model.
+2. What counts as one order is the engine's to decide - in practice one request,
+   however many steps it has. The appliance learns of a new order only through
+   the reset invocation.
+
 ---
 
 ## 5. The skill
@@ -980,6 +1020,7 @@ Requirements:
 | Machine-specific defaults and starting points | Hard constraints, in the permissive direction |
 | New domain variables in the vendor namespace, with unit and meaning | Registry semantic IDs |
 | Notes: free text the machine may answer from (§6.7) | The meaning of a base identifier |
+| Marking the vendor's **own** variables as preferences (§9.4.4) | Marking a base variable as a preference |
 | Narrower target ranges for the vendor's own styles | The meaning of a base identifier |
 
 Base **diagnosis rules** are deliberately not extendable in this version. Those
@@ -988,6 +1029,14 @@ manufacturer changing them would move the safety and correctness argument onto
 the manufacturer's side of the boundary. A manufacturer that believes a rule is
 wrong for their machine expresses that through the skill, which is the correct
 mechanism: describe the machine differently, do not rewrite the reasoning.
+
+A vendor whose machine has settings of its own - a strength dial, a
+temperature level - MAY list those variables under `preference_variables`, as
+the base does for milk and sugar. A person may then ask for one alongside any
+style, and the engine never moves one to correct a fault (§7.1, §9.4.4). Only a
+variable the extension itself declares MAY be listed. Marking a base variable
+would reclassify a process variable as taste and put it beyond the engine's
+reach, which is why the base's own list stays the base's.
 
 ### 6.4 Constraint monotonicity
 
@@ -1015,6 +1064,8 @@ Before loading, the engine MUST verify:
 4. No redefinition of an unowned identifier.
 5. Constraint monotonicity per 6.4.
 6. No cycles in `inherits`.
+7. Every variable listed under `preference_variables` is one the extension
+   declares itself.
 
 A failing extension MUST be rejected with a reason and the engine MUST continue
 on base knowledge alone. A bad extension degrades a machine to standard
@@ -1446,8 +1497,9 @@ from the user's learned preference" is the level of detail required.
 
 ### 9.4 Structured intent
 
-Normative. This is the schema §9.3 requirement 3 calls for, and the only thing a
-model may emit on the request path.
+Normative at D0 and D1. This is the schema §9.3 requirement 3 calls for at those
+levels, and the only thing a model may emit on the request path there. At D2 the
+model plans instead: §9.4.10.
 
 Intent describes a **goal**, never an action. There is no field for a tool name
 and no way to add one. A model that wants a particular tool used cannot say so.
@@ -1867,6 +1919,58 @@ describes a machine that does not exist, and a person acting on it will correct
 a problem they do not have.
 
 ---
+
+#### 9.4.10 At D2 the model plans
+
+At D2 the reply to a request is one of three things: a **plan**, an **answer**
+(§9.4.5), or a **question back** (§9.4.3). A plan is what §3.3 and §9.3
+describe: the steps, in the order they should happen, each naming a tool by its
+index in a list the engine derived from the declaration, with a value for each
+of its settings.
+
+```json
+{"plan": {"steps": [
+  {"tool": 12, "values": {"level": 3}},
+  {"tool": 0,  "values": {"volume": 40}},
+  {"tool": 3,  "values": {"milk_amount": 3}}
+]}, "say": "An espresso, a little hotter, with a splash of milk."}
+```
+
+**The list.** Every tool an operator may invoke whose required parameters all
+take a number, in declaration order, numbered from zero. Tools reserved to the
+engine (`authority: ["engine"]`) are not in it. The engine MUST supply, for each
+tool: its name and description, any hazard, and for each setting its unit,
+range, resolution, default and the value the appliance last reported for it.
+The engine and the model MUST number the list the same way; the reply is a
+position in it and nothing else names a tool.
+
+**The checks.** Before anything moves, the engine MUST:
+
+1. refuse the whole plan if a step names an index outside the list, a setting
+   the tool does not have, or a value that is not finite, or leaves out a
+   required setting that has no default;
+2. give each value its parameter's declared unit, clamp it to the declared
+   range and snap it to the declared resolution, recording any value it moved
+   so the person can be told;
+3. require confirmation for a step whose tool declares a hazard and produces
+   nothing, as for a named action (§9.4.7);
+4. check the whole plan against the envelope - interlocks, invariants, rate
+   limits - before the first step is sent, and perform none of it if any step
+   fails;
+5. perform the steps in order, waiting for each operation to finish before the
+   next.
+
+The appliance validates every invocation independently, as §9.2 requires.
+
+**Below D2** a plan is refused: at D0 and D1 a model does not choose an
+actuation value (§9.3 requirement 1). An engine MUST NOT offer the plan form
+below D2, and MUST NOT offer the intent and named-action forms at D2. An engine
+MAY still accept those forms at D2 from a backend that sends them, checking
+them exactly as at D1.
+
+**A plan of one step naming the machine's stop** is acted on while an operation
+runs, because stopping is the one action that must not wait behind the
+operation it ends.
 
 ### 9.5 One variable at a time, not one action at a time
 

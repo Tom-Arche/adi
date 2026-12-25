@@ -205,6 +205,7 @@ pub fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         &declaration,
         Some(&skill),
         shared.as_ref(),
+        requested,
     )?;
     let voice = Voice::load(config_path.as_deref())?;
     let explainer = load_explainer(config_path.as_deref(), shared.as_ref());
@@ -340,6 +341,12 @@ pub fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         // reading that arrived in that gap is exactly the one the request is
         // about. A link that has died is reported by the command that follows.
         let _ = session.tick(now_ms);
+
+        // Every line is a new order: a person puts a fresh cup under the spout
+        // for each one, and a command queued during a drink comes back through
+        // here as a line of its own. Nothing is sent unless the order pours
+        // something a per-order limit counts; see `Session::begin_order`.
+        session.begin_order();
 
         // How many corrections the session had made before this command. The
         // difference afterwards is whether anything moved, which is the only
@@ -1354,6 +1361,16 @@ fn answer_now(
 
         // A stop is the one moving thing that must not wait - it is the whole
         // point of being able to speak during a drink.
+        Ok(Understood::Plan { steps })
+            if steps.len() == 1 && is_stop_step(session, &steps[0]) && stop_action(session).is_some() =>
+        {
+            println!("  stopping     ...");
+            let index = stop_action(session).expect("checked above");
+            match session.act(index, at_ms) {
+                Ok(_) => println!("  stopped      it did not finish"),
+                Err(error) => println!("  could not    {error}"),
+            }
+        }
         Ok(Understood::Action(index)) if stop_action(session) == Some(index) => {
             println!("  stopping     ...");
             match session.act(index, at_ms) {
@@ -1420,6 +1437,8 @@ struct Snapshot {
     history: Vec<adi_core::record::DecisionRecord>,
     memory: adi_core::memory::RecentCycles,
     measured: std::collections::BTreeMap<adi_protocol::ids::VariableId, Quantity>,
+    /// Where each setting stands, for a plan made while the machine is busy.
+    settings: std::collections::BTreeMap<String, Quantity>,
     recent: Vec<adi_decision::Turn>,
 }
 
@@ -1452,7 +1471,7 @@ fn think(
             cycle: None,
             memory: Some(&snapshot.memory),
             rejected: None,
-            settings: None,
+            settings: Some(&snapshot.settings),
             measured: Some(&snapshot.measured),
             recent: &snapshot.recent,
             // No style yet. These contexts serve the INTERPRETER, and the
@@ -1567,6 +1586,7 @@ fn snapshot(session: &Session<'_>, voice: &Voice, utterance: &str) -> Snapshot {
         history: session.history().to_vec(),
         memory: session.memory().clone(),
         measured: session.measurements().clone(),
+        settings: session.settings_now(),
         recent: voice.recent(),
     }
 }
@@ -1768,6 +1788,16 @@ fn attend(
 /// machine declares no such thing, and a machine with no stop cannot be
 /// interrupted - which is worth saying plainly rather than inventing a tool it
 /// does not have.
+/// Whether a plan step names the machine's stop. Stop must not wait behind the
+/// drink it is meant to end, so a plan of only this is acted on at once.
+fn is_stop_step(session: &Session<'_>, step: &adi_decision::PlannedStep) -> bool {
+    session
+        .declaration()
+        .plannable_tools()
+        .get(step.tool)
+        .is_some_and(|t| t.tool.id.0.ends_with(".stop"))
+}
+
 fn stop_action(session: &Session<'_>) -> Option<usize> {
     session
         .named_actions()
@@ -1955,12 +1985,14 @@ fn listen(
     let readings = session.measurements().clone();
 
     let recent = voice.recent();
+    // Where each setting stands, so a plan can change it from the present.
+    let settings_now = session.settings_now();
     let context = SelectionContext {
         history: session.history(),
         cycle: None,
         memory: Some(session.memory()),
         rejected: None,
-        settings: None,
+        settings: Some(&settings_now),
         measured: Some(&readings),
         // The exchange opened on the command that started the listening
         // rather than on the transcript, which is not yet known here. Harmless
@@ -2026,12 +2058,14 @@ fn request(
     // Held in a binding: `SelectionContext` borrows it, and a temporary would
     // be dropped at the end of the statement.
     let recent = voice.recent();
+    // Where each setting stands, so a plan can change it from the present.
+    let settings_now = session.settings_now();
     let context = SelectionContext {
         history: session.history(),
         cycle: None,
         memory: Some(session.memory()),
         rejected: None,
-        settings: None,
+        settings: Some(&settings_now),
         measured: Some(&readings),
         recent: &recent,
             // No style yet. These contexts serve the INTERPRETER, and the
@@ -2272,6 +2306,19 @@ fn act_on(
                 mind,
             )?;
         }
+        Understood::Plan { steps } => {
+            perform_plan(
+                session,
+                &steps,
+                now_ms,
+                voice,
+                say,
+                explainer,
+                declaration_path,
+                keyboard,
+                mind,
+            )?;
+        }
         Understood::Intent(intent) => {
             acknowledge(say, voice);
             perform_intent(
@@ -2457,6 +2504,100 @@ fn perform_intent(
             if session.produced(now_ms)? {
                 println!("  remembered   this drink, for a request phrased against it");
             }
+    Ok(())
+}
+
+/// Carry out a model's plan, at D2. ADI-P 3.3 and 9.3.
+///
+/// Checked first against the declaration (`resolve_plan`): every tool from the
+/// list, every value clamped into its range and given its unit, the whole plan
+/// refused if any step is malformed. A step with a hazard and nothing to deliver
+/// - a descale, a clean - waits for the person to confirm, as a named action
+/// does. Then the session runs it through the envelope and the appliance, and
+/// each step is supervised, printed and explained like any other.
+#[allow(clippy::too_many_arguments)]
+fn perform_plan(
+    session: &mut Session<'_>,
+    steps: &[adi_decision::PlannedStep],
+    now_ms: u64,
+    voice: &Voice,
+    say: Option<&str>,
+    explainer: &dyn Explainer,
+    declaration_path: &Path,
+    keyboard: &Keyboard,
+    mind: Option<&(std::sync::Arc<dyn Interpreter + Send + Sync>, String)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // The engine's own actions are numbered after the machine's tools. One of
+    // those acts on files beside the engine rather than on the machine, so it
+    // is carried out on its own and never mixed into a plan for the machine.
+    let machine_tools = session.declaration().plannable_tools().len();
+    if let [only] = steps {
+        if only.tool >= machine_tools && only.tool < machine_tools + ENGINE_ACTIONS.len() {
+            acknowledge(say, voice);
+            return perform_engine_action(only.tool - machine_tools, declaration_path, voice);
+        }
+    }
+
+    let resolved = match adi_decision::resolve_plan(session.declaration(), steps) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            // The model's plan did not fit the machine. Nothing ran. Said
+            // plainly to the person; the reason stays on the console.
+            println!("  could not    I could not work out how to do that on this machine");
+            println!("  reason       {error}");
+            voice.say(&Spoken::written(
+                "Sorry, I could not work out how to do that.".to_string(),
+            ));
+            return Ok(());
+        }
+    };
+
+    for step in &resolved {
+        let values: Vec<String> = step
+            .arguments
+            .iter()
+            .map(|(name, q)| format!("{name} {} {}", q.value, q.unit.as_str()))
+            .collect();
+        println!("  plan         {}  {}", step.name, values.join(", "));
+    }
+
+    let hazards: Vec<&str> = resolved
+        .iter()
+        .filter(|s| !s.hazard.is_empty() && !s.delivers)
+        .flat_map(|s| s.hazard.iter().map(String::as_str))
+        .collect();
+    if !hazards.is_empty() {
+        let question = format!(
+            "That involves {}. Shall I go ahead?",
+            hazards.join(" and ").replace('_', " ")
+        );
+        println!("  asks         {question}");
+        voice.say(&Spoken::written(question.clone()));
+        if !confirmed(keyboard) {
+            println!("  left it      nothing was done");
+            return Ok(());
+        }
+    }
+
+    acknowledge(say, voice);
+    let turn = session.begin_plan(resolved, now_ms)?;
+    if attend(session, keyboard, now_ms, voice, mind)? == Attended::Stopped {
+        return Ok(());
+    }
+    for (record, invocation) in turn.records.iter().zip(&turn.performed) {
+        println!("  sent         {}", invocation.tool.as_str());
+        for (name, value) in &invocation.numeric_arguments {
+            println!("               {name} = {} {:?}", value.value, value.unit);
+        }
+        println!("  accepted     by the appliance");
+        for (parameter, wanted) in &record.clamped_from {
+            println!("  at limit     {parameter} asked for {wanted}; the machine's limit was used");
+        }
+        say_what_happened(explainer, record, voice);
+    }
+    if session.produced(now_ms)? {
+        println!("  remembered   this drink, for a request phrased against it");
+    }
     Ok(())
 }
 
@@ -3135,8 +3276,9 @@ fn load_interpreter(
     declaration: &adi_protocol::declaration::Declaration,
     skill: Option<&adi_protocol::skill::Skill>,
     shared: Option<&Arc<ProcessBackend>>,
+    level: AutonomyLevel,
 ) -> Result<Loaded, Box<dyn std::error::Error>> {
-    match start_interpreter(config_path, domain, declaration, skill, shared) {
+    match start_interpreter(config_path, domain, declaration, skill, shared, level) {
         Ok(Some((interpreter, label))) => {
             println!("  interpreter  {label}");
             Ok(Some((interpreter, label)))
@@ -3168,6 +3310,8 @@ pub(crate) fn start_interpreter(
     // some styles unproducible that are not.
     skill: Option<&adi_protocol::skill::Skill>,
     shared: Option<&Arc<ProcessBackend>>,
+    // At D2 the model plans with the tool list; below it, the intent contract.
+    level: AutonomyLevel,
 ) -> Result<Loaded, Box<dyn std::error::Error>> {
     let Some(path) = config_path else {
         return Ok(None);
@@ -3450,6 +3594,26 @@ pub(crate) fn start_interpreter(
                             }),
                     )
                     .collect(),
+                // At D2 the model plans with these: the machine's tools, then
+                // the engine's own actions numbered after them, so there is one
+                // way to act. Below D2, none, and the intent contract applies.
+                tools: if level == AutonomyLevel::D2 {
+                    let mut tools = adi_models::tool_lines(declaration);
+                    let first = tools.len();
+                    for (n, (name, description)) in ENGINE_ACTIONS.iter().enumerate() {
+                        tools.push(adi_models::ToolLine {
+                            index: first + n,
+                            id: String::new(),
+                            name: name.to_string(),
+                            description: Some(description.to_string()),
+                            hazard: Vec::new(),
+                            settings: Vec::new(),
+                        });
+                    }
+                    tools
+                } else {
+                    Vec::new()
+                },
             };
 
             // Over the program already running where there is one, so that

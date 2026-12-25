@@ -53,6 +53,23 @@ pub struct KnowledgeExtension {
     /// What this vendor wants the machine able to say. See [`Note`].
     #[serde(default)]
     pub notes: Vec<Note>,
+    /// Which of THIS vendor's own variables express taste rather than process.
+    ///
+    /// The base declares its own (milk, sugar). A vendor whose machine has
+    /// dials of its own - a strength setting, a temperature level - needs the
+    /// same standing for them: a person may ask for one alongside any drink,
+    /// and the engine never moves one to correct a fault. Without it a stated
+    /// "a bit hotter" on an espresso was dropped silently, because the recipe
+    /// does not cover temperature and only a preference survives that.
+    ///
+    /// ONLY variables this extension declares in `variables`, checked in
+    /// `validate` and again when the layer is added. The rule that kept this
+    /// field from vendors existed for a real reason: a vendor that could mark a
+    /// BASE variable as a preference could reclassify a process variable as
+    /// taste and take it out of the engine's reach. A vendor's own variable has
+    /// no base meaning to subvert.
+    #[serde(default)]
+    pub preference_variables: Vec<VariableId>,
 }
 
 /// What a domain variable is.
@@ -216,10 +233,10 @@ impl KnowledgeExtension {
             material_priors: self.material_priors,
             default_steps,
             constraints: self.constraints,
-            // Only the base declares which variables are preferences. A vendor
-            // that could add one could reclassify a process variable as taste
-            // and take it out of the engine's reach.
-            preference_variables: Vec::new(),
+            // A vendor's preferences, limited to its own variables. That limit
+            // is what keeps a process variable from being reclassified as taste
+            // and taken out of the engine's reach; see the field.
+            preference_variables: self.preference_variables,
         }
     }
 }
@@ -529,6 +546,8 @@ pub enum ExtensionError {
     InheritanceCycle(String),
     #[error("range for '{0}' is empty: min exceeds max")]
     EmptyRange(String),
+    #[error("'{0}' is listed as a preference, but a vendor may mark only a variable it declares itself in `variables`")]
+    PreferenceNotOwn(String),
 }
 
 impl KnowledgeExtension {
@@ -605,6 +624,15 @@ impl KnowledgeExtension {
                     id: id.0.clone(),
                     namespace: self.namespace.clone(),
                 });
+            }
+        }
+
+        // A preference must be one of the variables just checked: declared
+        // here, so in this namespace and not a base variable. That is the whole
+        // of what makes it safe for a vendor to declare one.
+        for id in &self.preference_variables {
+            if !self.variables.contains_key(id) {
+                return Err(ExtensionError::PreferenceNotOwn(id.0.clone()));
             }
         }
 
@@ -734,6 +762,8 @@ pub enum KnowledgeError {
     Monotonicity(#[from] MonotonicityError),
     #[error("style '{style}' targets '{variable}', which no layer declares")]
     UndeclaredVariable { style: String, variable: String },
+    #[error("layer {layer:?} lists '{variable}' as a preference, but only a variable that layer declares itself may be one")]
+    PreferenceNotOwn { layer: Layer, variable: String },
     #[error("style '{style}' targets '{variable}' in {found}, but it is declared in {declared}")]
     TargetUnitMismatch {
         style: String,
@@ -799,6 +829,23 @@ impl Knowledge {
 
     fn push(&mut self, layer: KnowledgeLayer) -> Result<(), KnowledgeError> {
         self.check_targets_against_variables(&layer)?;
+
+        // Checked again here, not only in `KnowledgeExtension::validate`,
+        // because a layer can be constructed without passing through it. The
+        // base owns the unprefixed namespace and may mark any of its own; every
+        // other layer only the variables it declares itself.
+        if layer.layer != Layer::Base {
+            if let Some(id) = layer
+                .preference_variables
+                .iter()
+                .find(|id| !layer.variables.contains_key(*id))
+            {
+                return Err(KnowledgeError::PreferenceNotOwn {
+                    layer: layer.layer,
+                    variable: id.0.clone(),
+                });
+            }
+        }
 
         // Fold into a copy first. If any constraint widens, the copy is dropped
         // and this instance is untouched.
@@ -1047,9 +1094,12 @@ impl Knowledge {
     /// never try to correct a process fault by changing one. Base only, so a
     /// vendor cannot move a process variable out of the engine's reach.
     pub fn is_preference(&self, variable: &str) -> bool {
+        // Every layer, since a vendor may now declare preferences for its own
+        // variables. Safe to read them all because no layer can list a variable
+        // it does not own: `push` refuses one that tries.
         self.layers
-            .first()
-            .is_some_and(|b| b.preference_variables.iter().any(|v| v.0 == variable))
+            .iter()
+            .any(|l| l.preference_variables.iter().any(|v| v.0 == variable))
     }
 
     /// Every style the machine can be asked for, across all layers.

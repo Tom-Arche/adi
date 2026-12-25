@@ -99,6 +99,25 @@ pub struct Invariant {
     /// What resets the accumulator, for example ejecting the cup.
     #[serde(default)]
     pub reset_on: Vec<String>,
+    /// The total covers one order, not the whole session.
+    ///
+    /// For a machine that cannot sense its own container being replaced: a
+    /// coffee machine with no cup sensor knows a person puts a fresh cup under
+    /// the spout for every order, and nothing else. Without this, the only
+    /// reset is a tool somebody has to remember to call, and a session that
+    /// forgets refuses every drink once the total reaches the limit.
+    ///
+    /// With it, the engine invokes the first `reset_on` tool itself at the start
+    /// of each order that is about to add to the total. That one invocation
+    /// resets the appliance's accumulator and the engine's at the same moment,
+    /// so the two cannot come to disagree. Within one order the total still
+    /// accumulates, which is the protection that matters: two steps of one
+    /// request cannot together overfill the container.
+    ///
+    /// Requires a `reset_on` tool that the engine may invoke and that takes no
+    /// arguments; `validate` refuses the declaration otherwise.
+    #[serde(default)]
+    pub per_order: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +173,8 @@ pub enum ProtocolError {
     MissingResolution { tool: String, parameter: String },
     #[error("{context} names tool '{tool}', which this declaration does not declare")]
     UndeclaredToolInEnvelope { context: String, tool: String },
+    #[error("invariant '{invariant}' is per_order, so its first reset_on tool must be one the engine may invoke with no arguments: {problem}")]
+    PerOrderReset { invariant: String, problem: String },
     #[error("procedure '{procedure}' fixes outcome variable '{variable}'")]
     OutcomeHardcoded { procedure: String, variable: String },
     #[error(transparent)]
@@ -226,6 +247,32 @@ impl Declaration {
         for limit in &self.envelope.rate_limits {
             for tool in &limit.tools {
                 check(&format!("rate limit '{}'", limit.id), tool)?;
+            }
+        }
+
+        // A per-order total is reset by the engine itself, so the tool it uses
+        // must be one the engine is allowed to call and can call with nothing
+        // to decide. Caught here rather than at the first order, where it would
+        // surface as a refused drink with a reason about a tool nobody asked for.
+        for invariant in &self.envelope.invariants {
+            if !invariant.per_order {
+                continue;
+            }
+            let problem = |p: &str| ProtocolError::PerOrderReset {
+                invariant: invariant.id.clone(),
+                problem: p.to_string(),
+            };
+            let Some(first) = invariant.reset_on.first() else {
+                return Err(problem("it has no reset_on tool"));
+            };
+            let Some(tool) = self.tools.iter().find(|t| t.id.as_str() == first) else {
+                return Err(problem("that tool is not declared"));
+            };
+            if !tool.authority.contains(&declaration::Authority::Engine) {
+                return Err(problem("the engine is not in its authority"));
+            }
+            if !tool.parameters.values().all(declaration::Parameter::is_optional) {
+                return Err(problem("it takes a required argument"));
             }
         }
 

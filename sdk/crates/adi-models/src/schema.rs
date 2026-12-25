@@ -199,6 +199,216 @@ any quantity, setting or result: you do not know what the machine will choose,
 and this is spoken before anything has happened. Do not promise that it
 worked. Leave it out entirely if nothing needs saying.";
 
+/// The reply contract at D2, where the model plans what happens.
+///
+/// ADI-P 3.3 and 9.3: the model proposes the tools and their values as a
+/// sequence, and the engine verifies the whole plan before anything moves.
+pub const PLAN_INSTRUCTION: &str = "\
+Reply with one JSON object and nothing else.
+
+TO MAKE SOMETHING HAPPEN, give a plan: the steps, in the order they should
+happen, each naming a tool by its number from the tools listed above, with the
+value for each of its settings.
+
+  {\"plan\": {\"steps\": [{\"tool\": <number>, \"values\": {\"<setting>\": <number>}}]},
+   \"say\": \"<a short sentence to say while it happens>\"}
+
+You decide the steps and the values. Use the tools as a person standing at the
+machine would use its controls:
+
+  - Values are plain numbers in the unit shown for each setting, inside the
+    range shown. A setting you leave out takes its default where it has one.
+  - Put the steps in the order things must happen. A setting that changes how a
+    drink is made goes BEFORE the drink. Something added to a drink goes AFTER
+    it. Two drinks are two steps.
+  - Where someone asks for more or less of something without saying how much,
+    choose a sensible amount yourself, in proportion to the range. Where they
+    refer to the last drink or to now, work it out from what you are shown.
+  - A tool that makes a drink takes the dials (strength, temperature) as they
+    are set at that moment, so set those first when they should change.
+
+The engine checks every step against the machine's limits before anything
+moves: a value outside its range is brought to the nearest end of it, and a
+plan the machine cannot do safely is refused whole. You do not need to be
+cautious with values for that reason; you need to be right about what was
+asked for.
+
+If the person asked a question rather than requesting anything, answer it:
+  {\"answer\": {\"text\": \"<what to say>\", \"drew_on\": [\"<note id>\"]}}
+
+Answer only from what is given above. Where it does not cover the question, say
+so. List in drew_on the notes you used. Answer as yourself - \"I can make...\",
+not \"this machine offers\".
+
+ASK only when you cannot tell WHAT is wanted - which drink, when several fit:
+  {\"clarify\": {\"question\": \"<what to ask>\", \"because\": \"<why>\"}}
+
+Do not ask about amounts or settings you can choose yourself, and do not ask
+the same question twice: if they have answered, act on the answer.
+
+The sentence in `say` acknowledges what was asked for, in one short friendly
+sentence, said before anything has happened. Leave it out if nothing needs
+saying.";
+
+/// One tool in the D2 list, as the model and the schema see it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ToolLine {
+    /// Position in `Declaration::plannable_tools`. What a plan step names.
+    pub index: usize,
+    /// The tool's identifier. Not sent: a model names a tool by index, never
+    /// by string (ADI-P 9.3). Kept so the engine can look up where each of the
+    /// tool's settings stands.
+    #[serde(skip)]
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hazard: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<SettingSpec>,
+}
+
+/// One setting of a tool: its range, step, default, and where it is now.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SettingSpec {
+    pub name: String,
+    pub unit: String,
+    pub min: f64,
+    pub max: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<f64>,
+    /// Where the machine says it is set now, where it has said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub now: Option<f64>,
+    pub optional: bool,
+}
+
+/// The D2 list, built from the declaration. `now` is filled per request.
+pub fn tool_lines(declaration: &adi_protocol::Declaration) -> Vec<ToolLine> {
+    declaration
+        .plannable_tools()
+        .into_iter()
+        .map(|entry| ToolLine {
+            index: entry.index,
+            id: entry.tool.id.as_str().to_string(),
+            name: entry.name.to_string(),
+            description: entry.tool.description.as_ref().map(|d| d.trim().to_string()),
+            hazard: entry.tool.hazard.clone(),
+            settings: entry
+                .tool
+                .parameters
+                .iter()
+                .filter_map(|(name, parameter)| {
+                    let range = parameter.range()?;
+                    Some(SettingSpec {
+                        name: name.clone(),
+                        unit: range.unit.as_str().to_string(),
+                        min: range.min,
+                        max: range.max,
+                        step: range.resolution,
+                        default: parameter.default_number(),
+                        now: None,
+                        optional: parameter.is_optional(),
+                    })
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// The reply schema at D2: a plan, an answer, or a question back.
+///
+/// Each plan step is one of the listed tools, and its `values` may name only
+/// that tool's settings - so a setting a tool does not have cannot be written.
+/// Ranges are not encoded: the engine clamps, and some constrained decoders
+/// refuse numeric bounds. They are in the prompt instead.
+pub fn plan_schema(tools: &[ToolLine]) -> serde_json::Value {
+    use serde_json::json;
+
+    let step_shapes: Vec<serde_json::Value> = tools
+        .iter()
+        .map(|t| {
+            let mut properties = serde_json::Map::new();
+            for s in &t.settings {
+                properties.insert(s.name.clone(), json!({ "type": "number" }));
+            }
+            json!({
+                "type": "object",
+                "required": ["tool"],
+                "additionalProperties": false,
+                "properties": {
+                    "tool": { "enum": [t.index] },
+                    "values": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": properties
+                    }
+                }
+            })
+        })
+        .collect();
+
+    json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "required": ["plan"],
+                "additionalProperties": false,
+                "properties": {
+                    "plan": {
+                        "type": "object",
+                        "required": ["steps"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "steps": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": { "oneOf": step_shapes }
+                            }
+                        }
+                    },
+                    "say": { "type": "string" }
+                }
+            },
+            {
+                "type": "object",
+                "required": ["clarify"],
+                "additionalProperties": false,
+                "properties": {
+                    "clarify": {
+                        "type": "object",
+                        "required": ["question", "because"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "question": { "type": "string" },
+                            "because": { "type": "string" }
+                        }
+                    }
+                }
+            },
+            {
+                "type": "object",
+                "required": ["answer"],
+                "additionalProperties": false,
+                "properties": {
+                    "answer": {
+                        "type": "object",
+                        "required": ["text"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "text": { "type": "string" },
+                            "drew_on": { "type": "array", "items": { "type": "string" } }
+                        }
+                    }
+                }
+            }
+        ]
+    })
+}
+
 /// A variable as a narrowed schema needs it: its name, and its unit if it has
 /// one.
 pub struct SchemaVariable<'a> {

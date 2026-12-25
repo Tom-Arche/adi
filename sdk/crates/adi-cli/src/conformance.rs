@@ -414,6 +414,15 @@ fn run_case(
                         steps.len()
                     )]);
                 }
+                // A plan is the D2 contract. A conformance case runs below D2
+                // and states an expected target, which a plan does not express.
+                Ok(adi_decision::Understood::Plan { steps }) => {
+                    return Outcome::Fail(vec![format!(
+                        "the interpreter returned a plan of {} steps; a conformance \
+                         case runs below D2 and states a target, not a plan",
+                        steps.len()
+                    )]);
+                }
                 Ok(adi_decision::Understood::Clarify { question, because }) => {
                     return Outcome::Fail(vec![format!(
                         "the interpreter asked '{question}' rather than acting ({because})"

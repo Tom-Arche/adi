@@ -35,7 +35,8 @@ pub use explainer::ProcessExplainer;
 pub use learner::{Learned, LearnedConstraint, ProcessLearner};
 pub use process::{ProcessInterpreter, Surroundings};
 pub use schema::{
-    narrowed_schema, selection_schema, SchemaVariable, OUTPUT_INSTRUCTION, UNDERSTOOD_SCHEMA,
+    narrowed_schema, plan_schema, selection_schema, tool_lines, SchemaVariable, SettingSpec,
+    ToolLine, OUTPUT_INSTRUCTION, PLAN_INSTRUCTION, UNDERSTOOD_SCHEMA,
 };
 pub use scripted::ScriptedInterpreter;
 pub use speech::{ProcessSpeaker, ProcessTranscriber};

@@ -736,6 +736,130 @@ pub enum Understood {
     // schema is what a model obeys, so the schema wins and the variant bends.
     #[serde(rename = "steps")]
     Sequence(Vec<Step>),
+    /// At D2, what the model wants done: tools from the engine's numbered list,
+    /// with values, in the order they should happen.
+    ///
+    /// ADI-P 3.3 and 9.3: the model proposes the tools and their magnitudes as
+    /// a sequence, and the engine verifies the whole plan before anything
+    /// moves. Each step names a tool by its position in
+    /// `Declaration::plannable_tools`, never by string. Every value is checked
+    /// by `resolve_plan` - clamped to its declared range, snapped to its
+    /// resolution, given its declared unit - and then by the envelope, the
+    /// interlocks and the appliance itself.
+    ///
+    /// Wire form: `{"plan": {"steps": [{"tool": 4, "values": {"volume": 40}}]}}`.
+    Plan { steps: Vec<PlannedStep> },
+}
+
+/// One step of a plan: a tool by index, and the values to send it.
+///
+/// Values are bare numbers. The unit is the parameter's declared one, attached
+/// by the engine, so a model cannot send a number in a unit the machine never
+/// had. A parameter left out takes its declared default, where it has one.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PlannedStep {
+    pub tool: usize,
+    #[serde(default)]
+    pub values: std::collections::BTreeMap<String, f64>,
+}
+
+/// A plan step after the engine has checked it, ready to perform.
+#[derive(Debug, Clone)]
+pub struct ResolvedStep {
+    pub tool: SemanticId,
+    /// The tool's name, for the record and the explanation.
+    pub name: String,
+    /// What will be sent, each value in its parameter's declared unit, inside
+    /// its declared range, on its declared resolution.
+    pub arguments: std::collections::BTreeMap<String, Quantity>,
+    /// Where a value had to be moved to fit, what was asked for. The person is
+    /// owed that: a machine asked for more than it will do should say so.
+    pub clamped_from: Vec<(String, Quantity)>,
+    /// Non-empty where the declaration flags a hazard.
+    pub hazard: Vec<String>,
+    /// Whether the tool changes an outcome (makes something), or only acts on
+    /// the machine (a rinse, a stop).
+    pub delivers: bool,
+}
+
+/// Check a plan against the declaration. ADI-P 9.3 requirement 2.
+///
+/// Refuses the whole plan if any step names a tool outside the list, a setting
+/// the tool does not have, a value that is not finite, or leaves out a
+/// required setting that has no default. Clamps and snaps every value to what
+/// the declaration allows, and says where it did. Nothing here sends anything:
+/// the envelope, the interlocks and the appliance check again afterwards.
+pub fn resolve_plan(
+    declaration: &Declaration,
+    steps: &[PlannedStep],
+) -> Result<Vec<ResolvedStep>, DecisionError> {
+    if steps.is_empty() {
+        return Err(DecisionError::EmptyPlan);
+    }
+    let tools = declaration.plannable_tools();
+    let mut out = Vec::with_capacity(steps.len());
+
+    for step in steps {
+        let Some(entry) = tools.get(step.tool) else {
+            return Err(DecisionError::MalformedSelection(format!(
+                "plan step names tool {}, but the list has {} entries",
+                step.tool,
+                tools.len()
+            )));
+        };
+        let tool = entry.tool;
+
+        for name in step.values.keys() {
+            if !tool.parameters.contains_key(name) {
+                return Err(DecisionError::MalformedSelection(format!(
+                    "'{}' has no setting called '{name}'",
+                    entry.name
+                )));
+            }
+        }
+
+        let mut arguments = std::collections::BTreeMap::new();
+        let mut clamped_from = Vec::new();
+        for (name, parameter) in &tool.parameters {
+            let Some(range) = parameter.range() else {
+                continue; // not numeric, and optional - plannable_tools ensures it
+            };
+            let asked = match step.values.get(name) {
+                Some(v) => *v,
+                None => match parameter.default_number() {
+                    Some(d) => d,
+                    None if parameter.is_optional() => continue,
+                    None => {
+                        return Err(DecisionError::MalformedSelection(format!(
+                            "'{}' needs a value for '{name}', and the plan gave none",
+                            entry.name
+                        )))
+                    }
+                },
+            };
+            if !asked.is_finite() {
+                return Err(DecisionError::MalformedSelection(format!(
+                    "the value for '{name}' on '{}' is not a number",
+                    entry.name
+                )));
+            }
+            let sent = range.clamp(asked);
+            if range.exceeds(asked) {
+                clamped_from.push((name.clone(), Quantity::new(asked, range.unit)));
+            }
+            arguments.insert(name.clone(), Quantity::new(sent, range.unit));
+        }
+
+        out.push(ResolvedStep {
+            tool: tool.id.clone(),
+            name: entry.name.to_string(),
+            arguments,
+            clamped_from,
+            hazard: tool.hazard.clone(),
+            delivers: !tool.effects.is_empty(),
+        });
+    }
+    Ok(out)
 }
 
 /// One item of a [`Understood::Sequence`]: a named action, or an intent.

@@ -47,6 +47,27 @@ def context_lines(request):
             description = (style.get("description") or "").strip()
             lines.append("  {}: {}".format(name, description) if description
                          else "  " + name)
+    if request.get("tools"):
+        # D2: the tools a plan names by number, each setting with its range and
+        # where it is now.
+        lines.append("tools, each with the number a plan step names:")
+        for tool in request["tools"]:
+            head = "  {}: {}".format(tool.get("index", "?"), tool.get("name", "?"))
+            if tool.get("hazard"):
+                head += " (hazard: {})".format(", ".join(tool["hazard"]))
+            if tool.get("description"):
+                head += " - " + " ".join(tool["description"].split())
+            lines.append(head)
+            for setting in tool.get("settings", []):
+                line = "      {}: {} to {} {}".format(
+                    setting.get("name", "?"), setting.get("min"), setting.get("max"),
+                    setting.get("unit", ""),
+                )
+                if setting.get("default") is not None:
+                    line += ", default {}".format(setting["default"])
+                if setting.get("now") is not None:
+                    line += ", now {}".format(setting["now"])
+                lines.append(line)
     if request.get("materials"):
         lines.append("materials: " + ", ".join(request["materials"]))
     if request.get("variables"):

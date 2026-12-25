@@ -213,6 +213,22 @@ pub enum Parameter {
     },
 }
 
+/// One tool a model may put in a plan at D2, with its position in the list.
+///
+/// ADI-P 9.3: at D2 a model proposes a sequence of steps, each naming a tool by
+/// its index in a list the engine derived from the declaration, with values.
+/// This is that list. A tool reaches it when an operator may invoke it and
+/// every parameter it requires is a number - the only kind of value a plan
+/// carries. Engine-only tools, such as a per-order reset, are left out, so a
+/// model cannot reach them.
+#[derive(Debug, Clone)]
+pub struct PlannableTool<'a> {
+    pub index: usize,
+    pub tool: &'a Tool,
+    /// The tool's `name`, or the last segment of its identifier.
+    pub name: &'a str,
+}
+
 /// One action an operator may ask for by name. ADI-P 8.2.
 ///
 /// Not everything an appliance does is a quantity. `brew.start` moves a number
@@ -269,6 +285,32 @@ impl Declaration {
     /// argument is refused - reported, confusingly, as a precondition failure.
     /// Reading `default` here instead would build a list of actions the
     /// appliance rejects.
+    /// The tools a model may plan with at D2, in declaration order.
+    ///
+    /// An operator may invoke each, and every parameter each requires takes a
+    /// number. The index is what a plan step names; the engine and the model
+    /// both number this list from this function, so the two cannot disagree.
+    pub fn plannable_tools(&self) -> Vec<PlannableTool<'_>> {
+        self.tools
+            .iter()
+            .filter(|tool| {
+                tool.authority.contains(&Authority::Operator)
+                    && tool
+                        .parameters
+                        .values()
+                        .all(|p| p.is_numeric() || p.is_optional())
+            })
+            .enumerate()
+            .map(|(index, tool)| PlannableTool {
+                index,
+                tool,
+                name: tool.name.as_deref().unwrap_or_else(|| {
+                    tool.id.as_str().rsplit('.').next().unwrap_or(tool.id.as_str())
+                }),
+            })
+            .collect()
+    }
+
     pub fn operator_actions(&self) -> Vec<OperatorAction<'_>> {
         self.tools
             .iter()
@@ -320,6 +362,19 @@ impl Declaration {
 }
 
 impl Parameter {
+    /// The declared default, for a numeric parameter that has one.
+    pub fn default_number(&self) -> Option<f64> {
+        match self {
+            Parameter::Number { default, .. } => *default,
+            _ => None,
+        }
+    }
+
+    /// Whether this parameter takes a number.
+    pub fn is_numeric(&self) -> bool {
+        matches!(self, Parameter::Number { .. } | Parameter::Integer { .. })
+    }
+
     /// Whether an invocation may leave this parameter out.
     pub fn is_optional(&self) -> bool {
         match self {

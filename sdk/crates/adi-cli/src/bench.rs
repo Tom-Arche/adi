@@ -117,6 +117,8 @@ pub fn bench(
             // A bench builds the interpreter alone, with no chooser to share
             // the program with, so it starts its own.
             None,
+            // The default level, which is what a session runs at.
+            adi_decision::AutonomyLevel::default(),
         )?
         else {
             return Err(format!(

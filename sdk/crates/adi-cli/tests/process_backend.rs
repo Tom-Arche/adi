@@ -110,6 +110,7 @@ fn start() -> Option<ProcessInterpreter> {
             // These tests exercise the goal path, so no action is offered and
             // the schema carries no arm for one.
             actions: Vec::new(),
+            tools: Vec::new(),
         },
         ContextBudget::default(),
     )
@@ -390,6 +391,7 @@ fn one_program_serves_the_interpreter_and_the_chooser() {
             // These tests exercise the goal path, so no action is offered and
             // the schema carries no arm for one.
             actions: Vec::new(),
+            tools: Vec::new(),
         },
         ContextBudget::default(),
     );

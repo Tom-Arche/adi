@@ -83,13 +83,60 @@ fn both_collapse_to_the_same_layer_type() {
     assert_eq!(b.default_steps.get("cycle_time").map(|q| q.value), Some(2.0));
 }
 
-/// Only the base may say which variables express preference. A vendor able to
-/// add one could reclassify a process variable as taste and put it beyond the
-/// engine's reach.
+/// The extension used below: the shipped example, with one dial of its own.
+fn extension_with_a_dial() -> KnowledgeExtension {
+    let mut e = extension();
+    e.variables.insert(
+        VariableId::from("x.acme.strength"),
+        VariableDef {
+            unit: Unit::Step,
+            description: "The machine's strength dial.".into(),
+        },
+    );
+    e
+}
+
+/// A vendor may mark a variable of its OWN as a preference: a dial a person
+/// can ask for on any drink, and that the engine never moves to fix a fault.
+/// Without this a stated "a bit stronger" alongside a recipe was dropped.
 #[test]
-fn an_extension_cannot_declare_preference_variables() {
-    assert!(extension().into_layer(Layer::Vendor).preference_variables.is_empty());
-    assert!(!base().into_layer().preference_variables.is_empty());
+fn a_vendor_may_mark_its_own_variable_as_a_preference() {
+    let mut e = extension_with_a_dial();
+    e.preference_variables.push(VariableId::from("x.acme.strength"));
+    e.validate(&base()).expect("its own variable may be a preference");
+
+    let mut knowledge = Knowledge::new(base().into_layer()).unwrap();
+    knowledge.add(e.into_layer(Layer::Vendor)).unwrap();
+    assert!(knowledge.is_preference("x.acme.strength"));
+    assert!(knowledge.is_preference("additive_volume"), "the base's still count");
+}
+
+/// But never a BASE variable. That is the reason the field was withheld from
+/// vendors: marking a process variable as taste would put it beyond the
+/// engine's reach, and the limit to a vendor's own variables is what keeps
+/// that impossible.
+#[test]
+fn a_vendor_may_not_mark_a_base_variable_as_a_preference() {
+    let mut e = extension_with_a_dial();
+    e.preference_variables.push(VariableId::from("cycle_time"));
+    assert!(matches!(
+        e.validate(&base()),
+        Err(ExtensionError::PreferenceNotOwn(v)) if v == "cycle_time"
+    ));
+}
+
+/// And the same rule holds for a layer that never went through `validate`.
+#[test]
+fn a_layer_listing_a_variable_it_does_not_own_is_refused() {
+    let mut e = extension_with_a_dial();
+    e.preference_variables.push(VariableId::from("cycle_time"));
+
+    let mut knowledge = Knowledge::new(base().into_layer()).unwrap();
+    assert!(matches!(
+        knowledge.add(e.into_layer(Layer::Vendor)),
+        Err(KnowledgeError::PreferenceNotOwn { .. })
+    ));
+    assert!(!knowledge.is_preference("cycle_time"));
 }
 
 // -------------------------------------------------------------- validation

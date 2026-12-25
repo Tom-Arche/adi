@@ -148,6 +148,10 @@ enum Step {
         /// reading the record wants the word they said.
         name: String,
     },
+    /// A step of a model's plan at D2, already checked by
+    /// `adi_decision::resolve_plan`: values clamped, snapped and in their
+    /// declared units.
+    Plan(adi_decision::ResolvedStep),
 }
 
 /// What one turn of the loop produced.
@@ -253,6 +257,10 @@ pub struct Session<'a> {
     /// Held between starting an operation and recording it. See `produced`.
     pending: Option<Pending>,
     safety: SafetyState,
+
+    /// A new order has begun and its per-order totals have not been reset yet.
+    /// See `begin_order`.
+    order_fresh: bool,
 
     memory: RecentCycles,
     history: Vec<DecisionRecord>,
@@ -383,6 +391,7 @@ impl<'a> Session<'a> {
             selector,
             guard: Guard::new(declaration),
             safety: SafetyState::new(),
+            order_fresh: false,
             memory: RecentCycles::default(),
             history: Vec::new(),
             believed: BTreeMap::new(),
@@ -485,7 +494,12 @@ impl<'a> Session<'a> {
     /// every time: a machine that works on the second attempt teaches the
     /// person using it that the first one does not count.
     pub fn synchronise(&mut self, now_ms: u64) -> Result<(), SessionError> {
-        for attempt in 0..3u32 {
+        // Up to three seconds of wall time, a tenth of a second apart. An
+        // appliance can be busy for most of a second before its first answer -
+        // Bob greets its coffee machine at power on - and three quick attempts
+        // ran out first, so the first request of a session was made without
+        // knowing where any setting stood.
+        for attempt in 0..30u32 {
             // Each round is a fresh heartbeat, because the appliance reports
             // on contact and one lost heartbeat should not end the matter.
             self.last_heartbeat_ms = 0;
@@ -494,6 +508,7 @@ impl<'a> Session<'a> {
             if self.state_is_in_hand() {
                 return Ok(());
             }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
         Ok(())
     }
@@ -841,6 +856,89 @@ impl<'a> Session<'a> {
             },
         )
     }
+    /// Where every setting stands, as far as the engine knows: what the
+    /// appliance reported, or what it was last told. Keyed `tool#parameter`
+    /// (and by bare parameter name). Read-only; what the model is shown at D2
+    /// so it can plan a change from the present.
+    pub fn settings_now(&self) -> BTreeMap<String, Quantity> {
+        self.present_settings()
+    }
+
+    /// Carry out a model's plan. D2 only, ADI-P 3.3 and 9.3.
+    ///
+    /// The steps were checked by `adi_decision::resolve_plan`; this runs them
+    /// through the same path as every other action - the per-order cup reset,
+    /// the whole plan projected against the envelope before anything moves,
+    /// each step sent in order and each drink waited for, every step recorded.
+    /// Refused below D2, where a model may not choose an actuation value.
+    pub fn begin_plan(
+        &mut self,
+        steps: Vec<adi_decision::ResolvedStep>,
+        now_ms: u64,
+    ) -> Result<Turn, SessionError> {
+        if self.level != AutonomyLevel::D2 {
+            return Err(SessionError::Decision(adi_decision::DecisionError::MalformedSelection(
+                format!(
+                    "a plan of values is accepted only at D2, and this session runs at {}",
+                    self.level.as_str()
+                ),
+            )));
+        }
+        self.advance_to(now_ms);
+
+        // What this drink is made to, remembered once it finishes, so "the
+        // same as last time" has something to refer to. In the machine's own
+        // terms, tool and setting, because that is what the model plans in.
+        let makes = steps.iter().any(|s| s.delivers);
+        if makes {
+            let mut settings = BTreeMap::new();
+            for step in &steps {
+                for (parameter, value) in &step.arguments {
+                    settings.insert(
+                        adi_protocol::ids::VariableId(format!("{}.{parameter}", step.name)),
+                        *value,
+                    );
+                }
+            }
+            let label = steps
+                .iter()
+                .filter(|s| s.delivers)
+                .map(|s| s.name.clone())
+                .collect::<Vec<_>>()
+                .join(" + ");
+            self.pending = Some(Pending {
+                label: Some(label),
+                settings,
+            });
+        }
+
+        self.perform(
+            steps.into_iter().map(Step::Plan).collect(),
+            "plan",
+            &Grounds {
+                diagnoses: &[],
+                cycle: None,
+                resolution: None,
+                operator_asked: true,
+                style: None,
+            },
+        )
+    }
+
+    /// Mark the start of a new order: one request, however many steps it has.
+    ///
+    /// Nothing is sent here. The per-order totals (`Invariant::per_order`) are
+    /// reset at the first step of the order that would add to one, by invoking
+    /// that limit's reset tool - so an order that only turns a dial sends
+    /// nothing extra, and one that pours resets both the appliance's total and
+    /// the engine's through the same invocation.
+    ///
+    /// The caller decides what an order is, because only it knows where one
+    /// request ends and the next begins.
+    pub fn begin_order(&mut self) {
+        self.order_fresh = true;
+    }
+
 
     /// Serve a request. The path a spoken instruction takes once it has become
     /// structured intent.
@@ -1468,6 +1566,61 @@ impl<'a> Session<'a> {
     /// for a model's magnitudes, and the reason generalises: three steps that
     /// are each in range can still overflow a container, and finding that out
     /// after the first two have already poured is not finding it out.
+    /// Reset the per-order totals this plan would add to, by invoking each
+    /// one's reset tool.
+    ///
+    /// Silent: no record, no turn, nothing remembered, because nothing was
+    /// asked for and nothing was produced - it is the engine telling the
+    /// appliance that a new cup is under the spout, which is the one thing a
+    /// machine without a cup sensor can be sure of at the start of an order.
+    ///
+    /// The engine's own total is reset by committing the same invocation, so
+    /// it changes only if the appliance accepted the reset. A refused or lost
+    /// reset leaves both totals where they were and fails the order: the two
+    /// sides disagreeing about what is in the cup would be worse than one
+    /// order refused for an honest reason.
+    fn reset_order_totals(&mut self, plan: &[Invocation]) -> Result<(), SessionError> {
+        let mut resets: Vec<adi_protocol::ids::SemanticId> = Vec::new();
+        for invariant in &self.declaration.envelope.invariants {
+            if !invariant.per_order {
+                continue;
+            }
+            let adds = plan
+                .iter()
+                .any(|inv| invariant.accumulates.contains_key(inv.tool.as_str()));
+            if !adds {
+                continue;
+            }
+            // `validate` guarantees there is one, the engine may call it, and
+            // it needs no argument.
+            if let Some(tool) = invariant.reset_on.first() {
+                let tool = adi_protocol::ids::SemanticId::from(tool.as_str());
+                if !resets.contains(&tool) {
+                    resets.push(tool);
+                }
+            }
+        }
+        if resets.is_empty() {
+            // Nothing this plan does adds to a per-order total: a dial turned,
+            // say. Stay fresh, so the order's first pour still resets.
+            return Ok(());
+        }
+
+        for tool in resets {
+            let id = self.next_invocation_id;
+            self.next_invocation_id = self.next_invocation_id.wrapping_add(1).max(1);
+            let invocation = Invocation::new(tool, id);
+            if self.working() {
+                self.settle(self.now_ms)?;
+            }
+            self.wait_until_free(self.now_ms)?;
+            self.send_and_confirm(&invocation)?;
+            self.guard.commit(&invocation, &mut self.safety);
+        }
+        self.order_fresh = false;
+        Ok(())
+    }
+
     fn perform(
         &mut self,
         steps: Vec<Step>,
@@ -1490,11 +1643,23 @@ impl<'a> Session<'a> {
                 // is optional, so there is nothing missing here for the
                 // appliance to refuse.
                 Step::Act { tool, .. } => Invocation::new(tool.clone(), id),
+                Step::Plan(planned) => planned
+                    .arguments
+                    .iter()
+                    .fold(Invocation::new(planned.tool.clone(), id), |inv, (name, value)| {
+                        inv.with_number(name, *value)
+                    }),
             });
         }
 
         // Every step against the envelope, with the state advancing as it
         // would, so a sequence is judged as a sequence.
+        // A fresh order that is about to add to a per-order total resets it
+        // first, on both sides, before anything is projected against it.
+        if self.order_fresh {
+            self.reset_order_totals(&invocations)?;
+        }
+
         let mut projected = self.safety.clone();
         for invocation in &invocations {
             self.guard.check(invocation, &projected)?;
@@ -1579,6 +1744,12 @@ impl<'a> Session<'a> {
                     Self::setting_key(&correction.tool.0, &correction.parameter),
                     correction.absolute,
                 );
+            }
+            if let Step::Plan(planned) = step {
+                for (parameter, value) in &planned.arguments {
+                    self.believed
+                        .insert(Self::setting_key(&planned.tool.0, parameter), *value);
+                }
             }
         }
 
@@ -1882,6 +2053,15 @@ impl<'a> Session<'a> {
             .map(|(n, (step, invocation))| {
                 let correction = match step {
                     Step::Correct(correction) => correction,
+                    Step::Plan(planned) => {
+                        return Self::plan_record(
+                            self.level.as_str(),
+                            cycle_id,
+                            n,
+                            planned,
+                            invocation,
+                        )
+                    }
                     Step::Act { tool, name } => {
                         return Self::action_record(
                             self.level.as_str(),
@@ -1967,6 +2147,48 @@ impl<'a> Session<'a> {
     ///
     /// Taken as an associated function rather than a method because `record`
     /// holds a borrow of `self` while matching, and this needs none of it.
+    /// The record for one step of a model's plan.
+    ///
+    /// ADI-P 9.3 requirement 4: at D2 a decision is reconstructable rather than
+    /// reproducible, so the record says the model chose it, what was sent, and
+    /// where a value had to be brought inside its range - which the explainer
+    /// must admit rather than quietly deliver less.
+    fn plan_record(
+        level: &'static str,
+        cycle_id: &str,
+        n: usize,
+        planned: &adi_decision::ResolvedStep,
+        invocation: &Invocation,
+    ) -> DecisionRecord {
+        let settings: Vec<String> = invocation
+            .numeric_arguments
+            .iter()
+            .map(|(name, q)| format!("{name} {} {}", q.value, q.unit.as_str()))
+            .collect();
+        DecisionRecord {
+            cycle_id: cycle_id.to_string(),
+            decision_id: format!("{cycle_id}/{n}"),
+            autonomy_level: level,
+            cause: "requested".to_string(),
+            rule_id: String::new(),
+            selected_tool: Some(planned.tool.clone()),
+            selected_by: adi_core::SelectedBy::Model,
+            inputs: Vec::new(),
+            arguments: invocation.numeric_arguments.clone(),
+            clamped_from: planned
+                .clamped_from
+                .iter()
+                .map(|(name, asked)| (name.clone(), asked.value))
+                .collect(),
+            style: None,
+            explanation: if settings.is_empty() {
+                format!("Asked for, so I ran {}.", planned.name)
+            } else {
+                format!("Asked for, so I ran {} with {}.", planned.name, settings.join(", "))
+            },
+        }
+    }
+
     fn action_record(
         level: &'static str,
         cycle_id: &str,
